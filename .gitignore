@@ -1,0 +1,14 @@
+# Keystore & signing secrets (NEVER commit)
+keystore/
+*.keystore
+*.jks
+
+# Build outputs & binaries
+*.apk
+build/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+*.png
+*.log

@@ -1,0 +1,373 @@
+import hashlib
+import os
+import re
+import struct
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+import lz4.block
+
+AES_KEY = b"1234567870541704"
+AES_IV = b"7054170412345678"
+LZ4_CHUNK_SIZE = 1048576  # 1 MB default in LZ4net LZ4Stream
+HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+class BinReader:
+    __slots__ = ("data", "pos", "n")
+
+    def __init__(self, data: bytes):
+        self.data = data
+        self.pos = 0
+        self.n = len(data)
+
+    def read_fmt(self, fmt: str):
+        sz = struct.calcsize(fmt)
+        if self.pos + sz > self.n:
+            raise EOFError(f"Read {fmt} past EOF ({self.pos}+{sz} > {self.n})")
+        vals = struct.unpack_from(fmt, self.data, self.pos)
+        self.pos += sz
+        return vals[0] if len(vals) == 1 else vals
+
+    def read_bytes(self, length: int) -> bytes:
+        if self.pos + length > self.n:
+            raise EOFError(f"Read {length}B past EOF ({self.pos}+{length} > {self.n})")
+        out = self.data[self.pos : self.pos + length]
+        self.pos += length
+        return out
+
+    def read_u16_str(self) -> str:
+        blen = self.read_fmt("<H")
+        return self.read_bytes(blen).decode("utf-16le", errors="strict")
+
+
+def parse_textdata(raw: bytes):
+    r = BinReader(raw)
+    cnt = r.read_fmt("<i")
+    recs = []
+    for _ in range(cnt):
+        key = r.read_fmt("<I")
+        txt = r.read_u16_str()
+        recs.append((key, b"", (txt,)))
+    return cnt, r.pos == r.n, recs
+
+
+def parse_talkdata(raw: bytes):
+    r = BinReader(raw)
+    cnt = r.read_fmt("<i")
+    recs = []
+    for _ in range(cnt):
+        key = r.read_fmt("<H")
+        txt = r.read_u16_str()
+        recs.append((key, b"", (txt,)))
+    return cnt, r.pos == r.n, recs
+
+
+def parse_itemdata(raw: bytes):
+    r = BinReader(raw)
+    cnt = r.read_fmt("<i")
+    recs = []
+    mid_fmt = "<BHHHHHB i HBi BBBH 8i BBiiBBi BiH BH BH BH BBHi BBBBB BIBBB".replace(" ", "")
+    mid_sz = struct.calcsize(mid_fmt)
+    for _ in range(cnt):
+        name = r.read_u16_str()
+        mid = r.read_bytes(mid_sz)
+        item_id = struct.unpack_from("<H", mid, 1)[0]
+        desc = r.read_u16_str()
+        recs.append((item_id, mid, (name, desc)))
+    return cnt, r.pos == r.n, recs
+
+
+def parse_npcdata(raw: bytes):
+    r = BinReader(raw)
+    cnt = r.read_fmt("<i")
+    recs = []
+    tail_fmt = "<BHHH 4i BBBB ii 6H BHB 3H HBHB HHHH HHHH BB".replace(" ", "")
+    tail_sz = struct.calcsize(tail_fmt)
+    for _ in range(cnt):
+        name = r.read_u16_str()
+        tail = r.read_bytes(tail_sz)
+        npc_id = struct.unpack_from("<H", tail, 1)[0]
+        recs.append((npc_id, tail, (name,)))
+    return cnt, r.pos == r.n, recs
+
+
+def parse_skilldata(raw: bytes):
+    r = BinReader(raw)
+    cnt = r.read_fmt("<i")
+    recs = []
+    mid_fmt = "<BHHBIBBBBBBBBBBBB HH BH BHH".replace(" ", "")
+    mid_sz = struct.calcsize(mid_fmt)
+    for _ in range(cnt):
+        name = r.read_u16_str()
+        mid = r.read_bytes(mid_sz)
+        sk_id = struct.unpack_from("<H", mid, 1)[0]
+        desc = r.read_u16_str()
+        recs.append((sk_id, mid, (name, desc)))
+    return cnt, r.pos == r.n, recs
+
+
+def parse_markdata(raw: bytes):
+    r = BinReader(raw)
+    cnt = r.read_fmt("<i")
+    recs = []
+    mid_fmt = "<BHHB"
+    mid_sz = struct.calcsize(mid_fmt)
+    for _ in range(cnt):
+        name = r.read_u16_str()
+        mid = r.read_bytes(mid_sz)
+        mk_id = struct.unpack_from("<H", mid, 1)[0]
+        desc = r.read_u16_str()
+        recs.append((mk_id, mid, (name, desc)))
+    return cnt, r.pos == r.n, recs
+
+
+def parse_markstepdata(raw: bytes):
+    r = BinReader(raw)
+    cnt = r.read_fmt("<i")
+    recs = []
+    cond_sz = 12 * 5
+    tail_fmt = "<HHHBBBB"
+    tail_sz = struct.calcsize(tail_fmt)
+    for _ in range(cnt):
+        mk_id = r.read_fmt("<H")
+        step = r.read_fmt("<B")
+        desc = r.read_u16_str()
+        conds = r.read_bytes(cond_sz)
+        end_guide = r.read_u16_str()
+        tail = r.read_bytes(tail_sz)
+        recs.append(((mk_id, step), conds + tail, (desc, end_guide)))
+    return cnt, r.pos == r.n, recs
+
+
+def parse_collectwarriordata(raw: bytes, has_shine: bool = False):
+    r = BinReader(raw)
+    cnt = r.read_fmt("<i")
+    recs = []
+    head_fmt = "<HHHI" + ("HH" * 5) + ("B" if has_shine else "")
+    head_sz = struct.calcsize(head_fmt)
+    for _ in range(cnt):
+        head = r.read_bytes(head_sz)
+        cid = struct.unpack_from("<H", head, 0)[0]
+        story = r.read_u16_str()
+        recs.append((cid, head, (story,)))
+    return cnt, r.pos == r.n, recs
+
+
+def parse_sceneskilldata(raw: bytes):
+    r = BinReader(raw)
+    cnt = r.read_fmt("<i")
+    recs = []
+    mid_fmt = "<HBHB"
+    mid_sz = struct.calcsize(mid_fmt)
+    tail_fmt = "<HHBBBBHh"
+    tail_sz = struct.calcsize(tail_fmt)
+    for _ in range(cnt):
+        name = r.read_u16_str()
+        mid = r.read_bytes(mid_sz)
+        sid = struct.unpack_from("<H", mid, 0)[0]
+        desc = r.read_u16_str()
+        tail = r.read_bytes(tail_sz)
+        recs.append((sid, mid + tail, (name, desc)))
+    return cnt, r.pos == r.n, recs
+
+
+def parse_battleroyaleseals(raw: bytes):
+    r = BinReader(raw)
+    cnt = r.read_fmt("<i")
+    recs = []
+    for _ in range(cnt):
+        sid = r.read_fmt("<H")
+        name = r.read_u16_str()
+        q = r.read_bytes(1)
+        desc = r.read_u16_str()
+        recs.append((sid, q, (name, desc)))
+    return cnt, r.pos == r.n, recs
+
+
+def get_parser(rel_path: str, collect_warrior_has_shine: bool):
+    name = os.path.basename(rel_path)
+    if name.startswith("IOS_"):
+        name = name[4:]
+    mapping = {
+        "TextData_C.dat": parse_textdata,
+        "Talk_C.dat": parse_talkdata,
+        "Item_C.dat": parse_itemdata,
+        "Npc_C.dat": parse_npcdata,
+        "Skill_C.dat": parse_skilldata,
+        "Mark_C.dat": parse_markdata,
+        "MarkStep_C.dat": parse_markstepdata,
+        "CollectWarrior_C.dat": lambda raw: parse_collectwarriordata(raw, has_shine=collect_warrior_has_shine),
+        "SceneSkill_C.dat": parse_sceneskilldata,
+        "BattleRoyaleSeal_C.dat": parse_battleroyaleseals,
+    }
+    if name not in mapping:
+        raise KeyError(f"No binary validator registered for {rel_path}")
+    return mapping[name]
+
+
+def validate_dat_pair(orig_path: str, vn_path: str, rel_path: str, collect_warrior_has_shine: bool) -> dict:
+    parser = get_parser(rel_path, collect_warrior_has_shine)
+    orig_raw = open(orig_path, "rb").read()
+    vn_raw = open(vn_path, "rb").read()
+    ocnt, oeof, orecs = parser(orig_raw)
+    vcnt, veof, vrecs = parser(vn_raw)
+    if not (oeof and veof and ocnt == vcnt):
+        raise ValueError(f"{rel_path}: EOF/count mismatch (oeof={oeof}, veof={veof}, ocnt={ocnt}, vcnt={vcnt})")
+    id_diffs = 0
+    bin_diffs = 0
+    cjk_recs = 0
+    for (ok, ob, _), (vk, vb, vs) in zip(orecs, vrecs):
+        if ok != vk:
+            id_diffs += 1
+        if ob != vb:
+            bin_diffs += 1
+        if any(HAS_CJK_RE.search(s) for s in vs):
+            cjk_recs += 1
+    if id_diffs or bin_diffs:
+        raise ValueError(f"{rel_path}: binary mismatch (id_diffs={id_diffs}, bin_diffs={bin_diffs})")
+    return {"records": vcnt, "remaining_cjk": cjk_recs, "size": len(vn_raw)}
+
+
+def write_varint(val: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def read_varint(buf: bytes, pos: int):
+    result = 0
+    shift = 0
+    while True:
+        if pos >= len(buf):
+            return None, pos
+        b = buf[pos]
+        pos += 1
+        result += (b & 0x7F) << shift
+        shift += 7
+        if not (b & 0x80):
+            return result, pos
+
+
+def lz4stream_encode(raw: bytes, chunk_size: int = LZ4_CHUNK_SIZE) -> bytes:
+    out = bytearray()
+    for off in range(0, len(raw), chunk_size):
+        chunk = raw[off : off + chunk_size]
+        comp = lz4.block.compress(chunk, mode="high_compression", store_size=False)
+        if 0 < len(comp) < len(chunk):
+            out.extend(write_varint(0x03))  # Compressed | HighCompression
+            out.extend(write_varint(len(chunk)))
+            out.extend(write_varint(len(comp)))
+            out.extend(comp)
+        else:
+            out.extend(write_varint(0x02))  # HighCompression uncompressed
+            out.extend(write_varint(len(chunk)))
+            out.extend(chunk)
+    return bytes(out)
+
+
+def lz4stream_decode(comp_bytes: bytes) -> bytes:
+    out = bytearray()
+    pos = 0
+    n = len(comp_bytes)
+    while pos < n:
+        flags, pos = read_varint(comp_bytes, pos)
+        if flags is None:
+            break
+        is_comp = (flags & 0x01) != 0
+        orig_len, pos = read_varint(comp_bytes, pos)
+        comp_len, pos = read_varint(comp_bytes, pos) if is_comp else (orig_len, pos)
+        block = comp_bytes[pos : pos + comp_len]
+        pos += comp_len
+        if len(block) != comp_len:
+            raise ValueError(f"Truncated LZ4 block: {len(block)} != {comp_len}")
+        if is_comp:
+            out.extend(lz4.block.decompress(block, uncompressed_size=orig_len))
+        else:
+            out.extend(block)
+    return bytes(out)
+
+
+def aes_encrypt_lua(plain_utf8: bytes) -> bytes:
+    padder = padding.PKCS7(128).padder()
+    padded = padder.update(plain_utf8) + padder.finalize()
+    cipher = Cipher(algorithms.AES(AES_KEY), modes.CBC(AES_IV))
+    enc = cipher.encryptor()
+    return enc.update(padded) + enc.finalize()
+
+
+def aes_decrypt_lua(enc_bytes: bytes) -> bytes:
+    cipher = Cipher(algorithms.AES(AES_KEY), modes.CBC(AES_IV))
+    dec = cipher.decryptor()
+    padded = dec.update(enc_bytes) + dec.finalize()
+    unpadder = padding.PKCS7(128).unpadder()
+    return unpadder.update(padded) + unpadder.finalize()
+
+
+PRELOAD_STRING_REPLACEMENTS = [
+    (
+        'Str_DownloadSize = "本次下載 : %.2f MB\\n解壓縮後 : %.2f MB\\n請注意自身網路流量及儲存空間"',
+        'Str_DownloadSize = "Tải xuống lần này : %.2f MB\\nSau giải nén : %.2f MB\\nVui lòng chú ý lưu lượng mạng và dung lượng trống"',
+    ),
+    (
+        'Str_DiskFull = "儲存空間不足，請檢查儲存空間並重新啟動遊戲"',
+        'Str_DiskFull = "Không đủ dung lượng trống, vui lòng kiểm tra bộ nhớ và khởi động lại game"',
+    ),
+    (
+        'Str_DownloadResources = "下載遊戲資源 : %.2f MB / %.2f MB";',
+        'Str_DownloadResources = "Đang tải tài nguyên game : %.2f MB / %.2f MB";',
+    ),
+    (
+        'Str_DecompressResources = "解壓縮遊戲資源 : %d / %d";',
+        'Str_DecompressResources = "Đang giải nén tài nguyên game : %d / %d";',
+    ),
+    (
+        'Str_DownloadDatas = "下載遊戲演出、檔案 : %d / %d";',
+        'Str_DownloadDatas = "Đang tải dữ liệu hoạt ảnh, tệp tin : %d / %d";',
+    ),
+    (
+        'Str_DownloadImages = "下載遊戲圖片、檔案 : %.2f MB / %.2f MB";',
+        'Str_DownloadImages = "Đang tải hình ảnh, tệp tin : %.2f MB / %.2f MB";',
+    ),
+    (
+        'Str_DecompressImages = "解壓縮遊戲圖片、檔案 : %d / %d";',
+        'Str_DecompressImages = "Đang giải nén hình ảnh, tệp tin : %d / %d";',
+    ),
+    (
+        'Str_LoadData = "載入資料";',
+        'Str_LoadData = "Đang tải dữ liệu";',
+    ),
+    (
+        'Str_LoadResource = "載入資源";',
+        'Str_LoadResource = "Đang tải tài nguyên";',
+    ),
+    (
+        'Str_NeedDownLoadResource = "後續遊戲內容需更新遊戲資源"',
+        'Str_NeedDownLoadResource = "Nội dung tiếp theo cần cập nhật thêm tài nguyên game"',
+    ),
+]
+
+
+def translate_common_string_lua(src_utf8: bytes) -> bytes:
+    text = src_utf8.decode("utf-8")
+    for old, new in PRELOAD_STRING_REPLACEMENTS:
+        assert old in text, f"Missing expected preload string in string.lua: {old}"
+        text = text.replace(old, new, 1)
+    plain = text.encode("utf-8")
+    enc = aes_encrypt_lua(plain)
+    assert aes_decrypt_lua(enc) == plain
+    return enc
+
+
+def md5_upper(data: bytes) -> str:
+    return hashlib.md5(data).hexdigest().upper()
+
+
+def sha256_lower(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest().lower()

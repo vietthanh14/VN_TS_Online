@@ -1,0 +1,85 @@
+{
+  "ota_manifest_url": "https://github.com/vietthanh14/VN_TS_Online/releases/latest/download/ota_manifest.json",
+  "release_base_url": "https://github.com/vietthanh14/VN_TS_Online/releases/latest/download/",
+  "games": {
+    "tsm_tw": {
+      "display_name": "TSM TW VN",
+      "orig_package": "mycard.chinesegamer.tsm",
+      "new_package": "mycard.chinesegamer.tsm.vn",
+      "exe_ver": "2.7",
+      "data_ver": "2.4.87",
+      "revision": 1,
+      "proxy_port": 18614,
+      "cdn_old_prefix": "https://tsrtwftp.chinesegamer.net/tsr/",
+      "cdn_new_prefix": "http://127.0.0.1:18614/tsr_vn_cdn/tsr/",
+      "proxy_path_prefix": "/tsr_vn_cdn/tsr/",
+      "base_apk": "D:/BOT_TS/CLIENT/TSM_TW/base.apk",
+      "orig_assetbundles": "D:/BOT_TS/CLIENT/TSM_TW/AssetBundles",
+      "vn_assetbundles": "D:/BOT_TS/OpenTSBot/Data/TSM_TW/AssetBundles",
+      "lua_string_src": "D:/BOT_TS/CLIENT/TSM_TW/decrypted_lua/Common/string.lua",
+      "lua_string_enc_ref": "D:/BOT_TS/CLIENT/TSM_TW/AssetBundles/Lua/Common/string.lua",
+      "collect_warrior_has_shine": false,
+      "dat_files": [
+        "Data/TextData_C.dat",
+        "Data/Item_C.dat",
+        "Data/Npc_C.dat",
+        "Data/Skill_C.dat",
+        "Data/Mark_C.dat",
+        "Data/MarkStep_C.dat",
+        "Data/CollectWarrior_C.dat",
+        "Data/SceneSkill_C.dat",
+        "Data/BattleRoyaleSeal_C.dat"
+      ],
+      "comprese_files": [
+        "CompreseData/Talk_C.dat"
+      ],
+      "manifest_replacements": {
+        "mycard.chinesegamer.tsm": "mycard.chinesegamer.tsm.vn",
+        "tw.com.mycard.sdk.libs.PSDKApplication": "vn.ts.VnApplication",
+        "com.facebook.app.FacebookContentProvider340567329789923": "com.facebook.app.FacebookContentProvider340567329789923.vn",
+        "mycard.chinesegamer.tsm.FacebookInitProvider": "mycard.chinesegamer.tsm.vn.FacebookInitProvider",
+        "cct.mycard.chinesegamer.tsm": "cct.mycard.chinesegamer.tsm.vn"
+      },
+      "output_apk": "TSM_TW_VN_v2.7.apk"
+    },
+    "tsn_tw": {
+      "display_name": "TSN TW VN",
+      "orig_package": "net.chinesegamer.tsn",
+      "new_package": "net.chinesegamer.tsn.vn",
+      "exe_ver": "1.15",
+      "data_ver": "2.0.46",
+      "revision": 1,
+      "proxy_port": 18615,
+      "cdn_old_prefix": "https://tsnftp.chinesegamer.net/tsn/",
+      "cdn_new_prefix": "http://127.0.0.1:18615/tsn_vn_c/tsn/",
+      "proxy_path_prefix": "/tsn_vn_c/tsn/",
+      "base_apk": "D:/BOT_TS/CLIENT/TSNPC/android_apk/base.apk",
+      "orig_assetbundles": "D:/BOT_TS/CLIENT/TSNPC/AssetBundles",
+      "vn_assetbundles": "D:/BOT_TS/OpenTSBot/Data/TSN_TW/AssetBundles",
+      "lua_string_url": "https://tsnftp.chinesegamer.net/tsn/2.0.46/LuaScripts/Lua/Common/string.lua",
+      "collect_warrior_has_shine": true,
+      "dat_files": [
+        "Data/IOS_TextData_C.dat",
+        "Data/IOS_Item_C.dat",
+        "Data/IOS_Npc_C.dat",
+        "Data/IOS_Skill_C.dat",
+        "Data/IOS_Mark_C.dat",
+        "Data/IOS_MarkStep_C.dat",
+        "Data/IOS_CollectWarrior_C.dat"
+      ],
+      "comprese_files": [
+        "CompreseData/Talk_C.dat"
+      ],
+      "manifest_replacements": {
+        "net.chinesegamer.tsn": "net.chinesegamer.tsn.vn",
+        "net.chinesegamer.tsn.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION": "net.chinesegamer.tsn.vn.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+        "tw.com.mycard.sdk.libs.PSDKApplication": "vn.ts.VnApplication",
+        "com.facebook.app.FacebookContentProvider838140804218805": "com.facebook.app.FacebookContentProvider838140804218805.vn",
+        "net.chinesegamer.tsn.FacebookInitProvider": "net.chinesegamer.tsn.vn.FacebookInitProvider",
+        "net.chinesegamer.tsn.firebaseinitprovider": "net.chinesegamer.tsn.vn.firebaseinitprovider",
+        "cct.net.chinesegamer.tsn": "cct.net.chinesegamer.tsn.vn"
+      },
+      "output_apk": "TSN_TW_VN_v1.15.apk"
+    }
+  }
+}
