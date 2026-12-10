@@ -2,9 +2,17 @@ import hashlib
 import os
 import re
 import struct
+import sys
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 import lz4.block
+
+OPENTSBOT_ROOT = "D:/BOT_TS/OpenTSBot"
+if OPENTSBOT_ROOT not in sys.path:
+    sys.path.insert(0, OPENTSBOT_ROOT)
+
+from tools.l10n.build_l10n import compile_dat_with_catalog  # noqa: E402
+from tools.l10n.dat_codec import TABLE_SCHEMAS, parse_file  # noqa: E402, F401
 
 AES_KEY = b"1234567870541704"
 AES_IV = b"7054170412345678"
@@ -184,48 +192,71 @@ def parse_battleroyaleseals(raw: bytes):
     return cnt, r.pos == r.n, recs
 
 
-def get_parser(rel_path: str, collect_warrior_has_shine: bool):
+BASENAME_TO_TABLE_ID = {schema.base_filename: tid for tid, schema in TABLE_SCHEMAS.items()}
+
+
+def resolve_table_id(rel_path: str) -> str:
     name = os.path.basename(rel_path)
     if name.startswith("IOS_"):
         name = name[4:]
-    mapping = {
-        "TextData_C.dat": parse_textdata,
-        "Talk_C.dat": parse_talkdata,
-        "Item_C.dat": parse_itemdata,
-        "Npc_C.dat": parse_npcdata,
-        "Skill_C.dat": parse_skilldata,
-        "Mark_C.dat": parse_markdata,
-        "MarkStep_C.dat": parse_markstepdata,
-        "CollectWarrior_C.dat": lambda raw: parse_collectwarriordata(raw, has_shine=collect_warrior_has_shine),
-        "SceneSkill_C.dat": parse_sceneskilldata,
-        "BattleRoyaleSeal_C.dat": parse_battleroyaleseals,
+    if name not in BASENAME_TO_TABLE_ID:
+        raise KeyError(f"No dat_codec table registered for {rel_path}")
+    return BASENAME_TO_TABLE_ID[name]
+
+
+def resolve_game_lang_cfg(game_id: str, game_cfg: dict, lang: str) -> dict:
+    variants = game_cfg.get("lang_variants", {})
+    if lang not in variants:
+        raise KeyError(f"Language '{lang}' not configured for game '{game_id}'")
+    variant = variants[lang]
+    merged = dict(game_cfg)
+    merged.update(variant)
+    merged["game_id"] = game_id
+    merged["lang"] = lang
+    pkg_suffix = variant["pkg_suffix"]
+    merged["manifest_replacements"] = {
+        k: v.format(pkg_suffix=pkg_suffix)
+        for k, v in game_cfg["manifest_replacements"].items()
     }
-    if name not in mapping:
-        raise KeyError(f"No binary validator registered for {rel_path}")
-    return mapping[name]
+    old_b = merged["cdn_old_prefix"].encode("ascii")
+    new_b = merged["cdn_new_prefix"].encode("ascii")
+    assert len(old_b) == len(new_b), (
+        f"{game_id}/{lang}: CDN prefix length mismatch ({len(old_b)} vs {len(new_b)})"
+    )
+    return merged
 
 
-def validate_dat_pair(orig_path: str, vn_path: str, rel_path: str, collect_warrior_has_shine: bool) -> dict:
-    parser = get_parser(rel_path, collect_warrior_has_shine)
-    orig_raw = open(orig_path, "rb").read()
-    vn_raw = open(vn_path, "rb").read()
-    ocnt, oeof, orecs = parser(orig_raw)
-    vcnt, veof, vrecs = parser(vn_raw)
-    if not (oeof and veof and ocnt == vcnt):
-        raise ValueError(f"{rel_path}: EOF/count mismatch (oeof={oeof}, veof={veof}, ocnt={ocnt}, vcnt={vcnt})")
+def validate_dat_pair(
+    orig_path: str,
+    out_path: str,
+    rel_path: str,
+    collect_warrior_has_shine: bool = False,
+) -> dict:
+    del collect_warrior_has_shine
+    tid = resolve_table_id(rel_path)
+    orig_parsed = parse_file(tid, orig_path)
+    out_parsed = parse_file(tid, out_path)
+    if orig_parsed.record_count != out_parsed.record_count:
+        raise ValueError(
+            f"{rel_path}: count mismatch ({orig_parsed.record_count} vs {out_parsed.record_count})"
+        )
     id_diffs = 0
     bin_diffs = 0
     cjk_recs = 0
-    for (ok, ob, _), (vk, vb, vs) in zip(orecs, vrecs):
-        if ok != vk:
+    for orec, vrec in zip(orig_parsed.records, out_parsed.records):
+        if orec.key != vrec.key:
             id_diffs += 1
-        if ob != vb:
+        if orec.chunks != vrec.chunks:
             bin_diffs += 1
-        if any(HAS_CJK_RE.search(s) for s in vs):
+        if any(HAS_CJK_RE.search(s) for s in vrec.strings.values()):
             cjk_recs += 1
     if id_diffs or bin_diffs:
         raise ValueError(f"{rel_path}: binary mismatch (id_diffs={id_diffs}, bin_diffs={bin_diffs})")
-    return {"records": vcnt, "remaining_cjk": cjk_recs, "size": len(vn_raw)}
+    return {
+        "records": out_parsed.record_count,
+        "remaining_cjk": cjk_recs,
+        "size": os.path.getsize(out_path),
+    }
 
 
 def write_varint(val: int) -> bytes:
@@ -310,53 +341,144 @@ def aes_decrypt_lua(enc_bytes: bytes) -> bytes:
     return unpadder.update(padded) + unpadder.finalize()
 
 
-PRELOAD_STRING_REPLACEMENTS = [
-    (
-        'Str_DownloadSize = "本次下載 : %.2f MB\\n解壓縮後 : %.2f MB\\n請注意自身網路流量及儲存空間"',
-        'Str_DownloadSize = "Tải xuống lần này : %.2f MB\\nSau giải nén : %.2f MB\\nVui lòng chú ý lưu lượng mạng và dung lượng trống"',
-    ),
-    (
-        'Str_DiskFull = "儲存空間不足，請檢查儲存空間並重新啟動遊戲"',
-        'Str_DiskFull = "Không đủ dung lượng trống, vui lòng kiểm tra bộ nhớ và khởi động lại game"',
-    ),
-    (
-        'Str_DownloadResources = "下載遊戲資源 : %.2f MB / %.2f MB";',
-        'Str_DownloadResources = "Đang tải tài nguyên game : %.2f MB / %.2f MB";',
-    ),
-    (
-        'Str_DecompressResources = "解壓縮遊戲資源 : %d / %d";',
-        'Str_DecompressResources = "Đang giải nén tài nguyên game : %d / %d";',
-    ),
-    (
-        'Str_DownloadDatas = "下載遊戲演出、檔案 : %d / %d";',
-        'Str_DownloadDatas = "Đang tải dữ liệu hoạt ảnh, tệp tin : %d / %d";',
-    ),
-    (
-        'Str_DownloadImages = "下載遊戲圖片、檔案 : %.2f MB / %.2f MB";',
-        'Str_DownloadImages = "Đang tải hình ảnh, tệp tin : %.2f MB / %.2f MB";',
-    ),
-    (
-        'Str_DecompressImages = "解壓縮遊戲圖片、檔案 : %d / %d";',
-        'Str_DecompressImages = "Đang giải nén hình ảnh, tệp tin : %d / %d";',
-    ),
-    (
-        'Str_LoadData = "載入資料";',
-        'Str_LoadData = "Đang tải dữ liệu";',
-    ),
-    (
-        'Str_LoadResource = "載入資源";',
-        'Str_LoadResource = "Đang tải tài nguyên";',
-    ),
-    (
-        'Str_NeedDownLoadResource = "後續遊戲內容需更新遊戲資源"',
-        'Str_NeedDownLoadResource = "Nội dung tiếp theo cần cập nhật thêm tài nguyên game"',
-    ),
-]
+PRELOAD_STRING_REPLACEMENTS_BY_LANG = {
+    "vi": [
+        (
+            'Str_DownloadSize = "本次下載 : %.2f MB\\n解壓縮後 : %.2f MB\\n請注意自身網路流量及儲存空間"',
+            'Str_DownloadSize = "Tải xuống lần này : %.2f MB\\nSau giải nén : %.2f MB\\nVui lòng chú ý lưu lượng mạng và dung lượng trống"',
+        ),
+        (
+            'Str_DiskFull = "儲存空間不足，請檢查儲存空間並重新啟動遊戲"',
+            'Str_DiskFull = "Không đủ dung lượng trống, vui lòng kiểm tra bộ nhớ và khởi động lại game"',
+        ),
+        (
+            'Str_DownloadResources = "下載遊戲資源 : %.2f MB / %.2f MB";',
+            'Str_DownloadResources = "Đang tải tài nguyên game : %.2f MB / %.2f MB";',
+        ),
+        (
+            'Str_DecompressResources = "解壓縮遊戲資源 : %d / %d";',
+            'Str_DecompressResources = "Đang giải nén tài nguyên game : %d / %d";',
+        ),
+        (
+            'Str_DownloadDatas = "下載遊戲演出、檔案 : %d / %d";',
+            'Str_DownloadDatas = "Đang tải dữ liệu hoạt ảnh, tệp tin : %d / %d";',
+        ),
+        (
+            'Str_DownloadImages = "下載遊戲圖片、檔案 : %.2f MB / %.2f MB";',
+            'Str_DownloadImages = "Đang tải hình ảnh, tệp tin : %.2f MB / %.2f MB";',
+        ),
+        (
+            'Str_DecompressImages = "解壓縮遊戲圖片、檔案 : %d / %d";',
+            'Str_DecompressImages = "Đang giải nén hình ảnh, tệp tin : %d / %d";',
+        ),
+        (
+            'Str_LoadData = "載入資料";',
+            'Str_LoadData = "Đang tải dữ liệu";',
+        ),
+        (
+            'Str_LoadResource = "載入資源";',
+            'Str_LoadResource = "Đang tải tài nguyên";',
+        ),
+        (
+            'Str_NeedDownLoadResource = "後續遊戲內容需更新遊戲資源"',
+            'Str_NeedDownLoadResource = "Nội dung tiếp theo cần cập nhật thêm tài nguyên game"',
+        ),
+    ],
+    "th": [
+        (
+            'Str_DownloadSize = "本次下載 : %.2f MB\\n解壓縮後 : %.2f MB\\n請注意自身網路流量及儲存空間"',
+            'Str_DownloadSize = "ขนาดดาวน์โหลด : %.2f MB\\nหลังแตกไฟล์ : %.2f MB\\nโปรดตรวจสอบอินเทอร์เน็ตและพื้นที่จัดเก็บ"',
+        ),
+        (
+            'Str_DiskFull = "儲存空間不足，請檢查儲存空間並重新啟動遊戲"',
+            'Str_DiskFull = "พื้นที่จัดเก็บไม่เพียงพอ กรุณาตรวจสอบพื้นที่และเปิดเกมใหม่อีกครั้ง"',
+        ),
+        (
+            'Str_DownloadResources = "下載遊戲資源 : %.2f MB / %.2f MB";',
+            'Str_DownloadResources = "กำลังดาวน์โหลดทรัพยากรเกม : %.2f MB / %.2f MB";',
+        ),
+        (
+            'Str_DecompressResources = "解壓縮遊戲資源 : %d / %d";',
+            'Str_DecompressResources = "กำลังแตกไฟล์ทรัพยากรเกม : %d / %d";',
+        ),
+        (
+            'Str_DownloadDatas = "下載遊戲演出、檔案 : %d / %d";',
+            'Str_DownloadDatas = "กำลังดาวน์โหลดข้อมูลและไฟล์เกม : %d / %d";',
+        ),
+        (
+            'Str_DownloadImages = "下載遊戲圖片、檔案 : %.2f MB / %.2f MB";',
+            'Str_DownloadImages = "กำลังดาวน์โหลดรูปภาพและไฟล์เกม : %.2f MB / %.2f MB";',
+        ),
+        (
+            'Str_DecompressImages = "解壓縮遊戲圖片、檔案 : %d / %d";',
+            'Str_DecompressImages = "กำลังแตกไฟล์รูปภาพและไฟล์เกม : %d / %d";',
+        ),
+        (
+            'Str_LoadData = "載入資料";',
+            'Str_LoadData = "กำลังโหลดข้อมูล";',
+        ),
+        (
+            'Str_LoadResource = "載入資源";',
+            'Str_LoadResource = "กำลังโหลดทรัพยากร";',
+        ),
+        (
+            'Str_NeedDownLoadResource = "後續遊戲內容需更新遊戲資源"',
+            'Str_NeedDownLoadResource = "เนื้อหาถัดไปจำเป็นต้องอัปเดตทรัพยากรเกมเพิ่มเติม"',
+        ),
+    ],
+    "en": [
+        (
+            'Str_DownloadSize = "本次下載 : %.2f MB\\n解壓縮後 : %.2f MB\\n請注意自身網路流量及儲存空間"',
+            'Str_DownloadSize = "Download size : %.2f MB\\nAfter extraction : %.2f MB\\nPlease check your network data and storage space"',
+        ),
+        (
+            'Str_DiskFull = "儲存空間不足，請檢查儲存空間並重新啟動遊戲"',
+            'Str_DiskFull = "Insufficient storage space, please check storage and restart the game"',
+        ),
+        (
+            'Str_DownloadResources = "下載遊戲資源 : %.2f MB / %.2f MB";',
+            'Str_DownloadResources = "Downloading game resources : %.2f MB / %.2f MB";',
+        ),
+        (
+            'Str_DecompressResources = "解壓縮遊戲資源 : %d / %d";',
+            'Str_DecompressResources = "Extracting game resources : %d / %d";',
+        ),
+        (
+            'Str_DownloadDatas = "下載遊戲演出、檔案 : %d / %d";',
+            'Str_DownloadDatas = "Downloading game scenes and files : %d / %d";',
+        ),
+        (
+            'Str_DownloadImages = "下載遊戲圖片、檔案 : %.2f MB / %.2f MB";',
+            'Str_DownloadImages = "Downloading game images and files : %.2f MB / %.2f MB";',
+        ),
+        (
+            'Str_DecompressImages = "解壓縮遊戲圖片、檔案 : %d / %d";',
+            'Str_DecompressImages = "Extracting game images and files : %d / %d";',
+        ),
+        (
+            'Str_LoadData = "載入資料";',
+            'Str_LoadData = "Loading data";',
+        ),
+        (
+            'Str_LoadResource = "載入資源";',
+            'Str_LoadResource = "Loading resources";',
+        ),
+        (
+            'Str_NeedDownLoadResource = "後續遊戲內容需更新遊戲資源"',
+            'Str_NeedDownLoadResource = "Upcoming game content requires updating game resources"',
+        ),
+    ],
+}
+
+PRELOAD_STRING_REPLACEMENTS = PRELOAD_STRING_REPLACEMENTS_BY_LANG["vi"]
 
 
-def translate_common_string_lua(src_utf8: bytes) -> bytes:
+def translate_common_string_lua(src_utf8: bytes, lang: str = "vi") -> bytes:
+    replacements = PRELOAD_STRING_REPLACEMENTS_BY_LANG.get(lang)
+    if replacements is None:
+        raise ValueError(f"Unsupported language for string.lua: {lang}")
     text = src_utf8.decode("utf-8")
-    for old, new in PRELOAD_STRING_REPLACEMENTS:
+    for old, new in replacements:
         assert old in text, f"Missing expected preload string in string.lua: {old}"
         text = text.replace(old, new, 1)
     plain = text.encode("utf-8")

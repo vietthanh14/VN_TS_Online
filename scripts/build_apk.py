@@ -7,6 +7,7 @@ import struct
 import subprocess
 import zipfile
 
+from common import resolve_game_lang_cfg
 from compile_dex import compile_dex
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -305,17 +306,18 @@ def patch_resources_arsc(arsc: bytes, orig_pkg: str, new_pkg: str) -> bytes:
     return bytes(patched)
 
 
-def build_game_apk(game_id: str, cfg: dict):
-    print(f"\n==================== BUILD APK {game_id} -> {cfg['output_apk']} ====================")
+def build_game_apk(game_id: str, lang: str, game_cfg: dict):
+    cfg = resolve_game_lang_cfg(game_id, game_cfg, lang)
+    print(f"\n==================== BUILD APK {game_id}/{lang} -> {cfg['output_apk']} ====================")
     base_apk = cfg["base_apk"]
-    vndata_dir = os.path.join(BUILD_DIR, "vndata", game_id)
+    vndata_dir = os.path.join(BUILD_DIR, "vndata", game_id, lang)
     assert os.path.exists(base_apk), f"Missing {base_apk}"
     assert os.path.isdir(vndata_dir), f"Missing {vndata_dir} — run prepare_vndata.py first"
     assert os.path.exists(KEYSTORE), f"Missing {KEYSTORE}"
 
     os.makedirs(DIST_DIR, exist_ok=True)
-    unsigned_apk = os.path.join(BUILD_DIR, f"{game_id}_unsigned.apk")
-    aligned_apk = os.path.join(BUILD_DIR, f"{game_id}_aligned.apk")
+    unsigned_apk = os.path.join(BUILD_DIR, f"{game_id}_{lang}_unsigned.apk")
+    aligned_apk = os.path.join(BUILD_DIR, f"{game_id}_{lang}_aligned.apk")
     out_apk = os.path.join(DIST_DIR, cfg["output_apk"])
 
     dex_bytes = open(DEX_PATH, "rb").read()
@@ -416,16 +418,20 @@ def build_game_apk(game_id: str, cfg: dict):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--game", default="all", help="tsm_tw | tsn_tw | all")
+    parser.add_argument("--lang", default="all", help="vi | th | en | all")
     args = parser.parse_args()
 
     compile_dex()
 
     top_cfg = json.load(open(GAMES_JSON, "r", encoding="utf-8"))
     games = top_cfg["games"]
+    all_langs = top_cfg.get("languages", ["vi", "th", "en"])
     targets = list(games.keys()) if args.game == "all" else [args.game]
+    target_langs = list(all_langs) if args.lang == "all" else [args.lang]
     for gid in targets:
         assert gid in games, f"Unknown game '{gid}'"
-        build_game_apk(gid, games[gid])
+        for lang in target_langs:
+            build_game_apk(gid, lang, games[gid])
 
 
 if __name__ == "__main__":

@@ -33,20 +33,25 @@ public final class VnCdnProxy {
     private static final String TAG = "VnCdnProxy";
     private static final AtomicBoolean STARTED = new AtomicBoolean(false);
     private static final Object OTA_LOCK = new Object();
+    private static final long OTA_RETRY_COOLDOWN_MS = 60_000L;
     private static final ConcurrentHashMap<String, Boolean> OTA_CHECKED = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Long> OTA_LAST_FAIL_MS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, OverrideMeta> META_CACHE = new ConcurrentHashMap<>();
 
     private static Context appContext;
     private static String gameId;
+    private static String lang;
     private static int port;
     private static String prefix;
     private static String upstreamBase;
     private static String bundledDataVer;
     private static int bundledRevision;
+    private static String bundledZipSha256;
     private static String otaManifestUrl;
 
     private static File externalManualDir;
     private static File externalOtaDir;
+    private static File externalOtaLangDir;
 
     private static final class OverrideMeta {
         final String md5Upper;
@@ -73,12 +78,13 @@ public final class VnCdnProxy {
         File extFiles = appContext.getExternalFilesDir(null);
         externalManualDir = (extFiles != null) ? new File(extFiles, "VNData") : null;
         externalOtaDir = (extFiles != null) ? new File(extFiles, "VNData_OTA") : null;
+        externalOtaLangDir = (externalOtaDir != null) ? new File(externalOtaDir, lang) : null;
 
         final ExecutorService pool = Executors.newFixedThreadPool(8);
         Thread acceptThread = new Thread(() -> {
             try (ServerSocket server = new ServerSocket(port, 50, InetAddress.getByName("127.0.0.1"))) {
                 server.setReuseAddress(true);
-                Log.i(TAG, "Listening [" + gameId + "] on http://127.0.0.1:" + port + prefix
+                Log.i(TAG, "Listening [" + gameId + "/" + lang + "] on http://127.0.0.1:" + port + prefix
                         + " (bundled_data_ver=" + bundledDataVer + ", rev=" + bundledRevision + ")");
                 while (true) {
                     final Socket sock = server.accept();
@@ -100,11 +106,16 @@ public final class VnCdnProxy {
             throw new IllegalStateException("Missing assets/VNData/proxy_config.properties", e);
         }
         gameId = props.getProperty("game_id", "tsm_tw").trim();
+        lang = props.getProperty("lang", "vi").trim().toLowerCase(Locale.ROOT);
+        if (lang.isEmpty()) {
+            lang = "vi";
+        }
         port = Integer.parseInt(props.getProperty("port", "18614").trim());
         prefix = props.getProperty("prefix", "/tsr_vn_cdn/tsr/").trim();
         upstreamBase = props.getProperty("upstream", "https://tsrtwftp.chinesegamer.net/tsr/").trim();
         bundledDataVer = props.getProperty("bundled_data_ver", "").trim();
         bundledRevision = Integer.parseInt(props.getProperty("bundled_revision", "1").trim());
+        bundledZipSha256 = props.getProperty("bundled_zip_sha256", "").trim().toLowerCase(Locale.ROOT);
         otaManifestUrl = props.getProperty("ota_manifest_url", "").trim();
     }
 
@@ -217,72 +228,114 @@ public final class VnCdnProxy {
         if (reqDataVer == null || reqDataVer.isEmpty() || otaManifestUrl == null || otaManifestUrl.isEmpty()) {
             return;
         }
-        if (OTA_CHECKED.putIfAbsent(reqDataVer, Boolean.TRUE) != null) {
-            return;
-        }
         synchronized (OTA_LOCK) {
+            if (Boolean.TRUE.equals(OTA_CHECKED.get(reqDataVer))) {
+                return;
+            }
+            Long lastFail = OTA_LAST_FAIL_MS.get(reqDataVer);
+            if (lastFail != null && (System.currentTimeMillis() - lastFail) < OTA_RETRY_COOLDOWN_MS) {
+                return;
+            }
             try {
-                byte[] manifestBytes = downloadWithRedirects(otaManifestUrl, 4000, 6000);
+                String sep = otaManifestUrl.contains("?") ? "&" : "?";
+                String manifestReqUrl = otaManifestUrl + sep + "t=" + System.currentTimeMillis();
+                byte[] manifestBytes = downloadWithRedirects(manifestReqUrl, 4000, 6000, true);
                 JSONObject root = new JSONObject(new String(manifestBytes, StandardCharsets.UTF_8));
                 JSONObject gameObj = root.optJSONObject(gameId);
                 if (gameObj == null) {
                     Log.i(TAG, "OTA manifest has no entry for " + gameId);
+                    OTA_CHECKED.put(reqDataVer, Boolean.TRUE);
                     return;
                 }
-                String remoteVer = gameObj.optString("data_ver", "").trim();
-                int remoteRev = gameObj.optInt("revision", 0);
-                String zipUrl = gameObj.optString("zip_url", "").trim();
-                String zipSha256 = gameObj.optString("zip_sha256", "").trim().toLowerCase(Locale.ROOT);
+                JSONObject targetObj = null;
+                JSONObject langsObj = gameObj.optJSONObject("languages");
+                if (langsObj != null) {
+                    targetObj = langsObj.optJSONObject(lang);
+                }
+                if (targetObj == null && "vi".equals(lang)) {
+                    targetObj = gameObj;
+                }
+                if (targetObj == null) {
+                    Log.i(TAG, "OTA manifest has no entry for " + gameId + "/" + lang);
+                    OTA_CHECKED.put(reqDataVer, Boolean.TRUE);
+                    return;
+                }
+
+                String remoteVer = targetObj.optString("data_ver", "").trim();
+                int remoteRev = targetObj.optInt("revision", 0);
+                String zipUrl = targetObj.optString("zip_url", "").trim();
+                String zipSha256 = targetObj.optString("zip_sha256", "").trim().toLowerCase(Locale.ROOT);
 
                 if (!reqDataVer.equals(remoteVer) || zipUrl.isEmpty() || zipSha256.length() != 64) {
-                    Log.i(TAG, "OTA skip: reqVer=" + reqDataVer + " remoteVer=" + remoteVer + " rev=" + remoteRev);
+                    Log.i(TAG, "OTA skip [" + gameId + "/" + lang + "]: reqVer=" + reqDataVer
+                            + " remoteVer=" + remoteVer + " rev=" + remoteRev);
+                    OTA_CHECKED.put(reqDataVer, Boolean.TRUE);
                     return;
                 }
                 int currentRev = getActiveRevisionForVersion(reqDataVer);
-                if (remoteRev <= currentRev) {
-                    Log.i(TAG, "OTA up-to-date [" + reqDataVer + "] rev=" + currentRev);
+                String currentSha256 = getActiveSha256ForVersion(reqDataVer);
+                boolean sameRevHashChanged = (remoteRev == currentRev)
+                        && !currentSha256.isEmpty()
+                        && !zipSha256.equals(currentSha256);
+                if (remoteRev < currentRev || (remoteRev == currentRev && !sameRevHashChanged)) {
+                    Log.i(TAG, "OTA up-to-date [" + gameId + "/" + lang + " " + reqDataVer + "] rev=" + currentRev);
+                    OTA_CHECKED.put(reqDataVer, Boolean.TRUE);
                     return;
                 }
-                if (externalOtaDir == null) {
+                if (externalOtaLangDir == null) {
+                    OTA_LAST_FAIL_MS.put(reqDataVer, System.currentTimeMillis());
                     return;
                 }
 
-                Log.i(TAG, "OTA updating [" + gameId + " " + reqDataVer + "] rev " + currentRev + " -> " + remoteRev);
-                byte[] zipBytes = downloadWithRedirects(zipUrl, 5000, 30000);
+                Log.i(TAG, "OTA updating [" + gameId + "/" + lang + " " + reqDataVer
+                        + "] rev " + currentRev + " -> " + remoteRev);
+                String zipSep = zipUrl.contains("?") ? "&" : "?";
+                String zipReqUrl = zipUrl + zipSep + "t=" + System.currentTimeMillis();
+                byte[] zipBytes = downloadWithRedirects(zipReqUrl, 5000, 30000, true);
                 String actualSha256 = sha256Hex(zipBytes);
                 if (!actualSha256.equals(zipSha256)) {
                     Log.w(TAG, "OTA SHA-256 mismatch: expected=" + zipSha256 + " actual=" + actualSha256);
+                    OTA_LAST_FAIL_MS.put(reqDataVer, System.currentTimeMillis());
                     return;
                 }
 
-                File tmpDir = new File(externalOtaDir, reqDataVer + ".tmp");
-                File targetDir = new File(externalOtaDir, reqDataVer);
+                File tmpDir = new File(externalOtaLangDir, reqDataVer + ".tmp");
+                File targetDir = new File(externalOtaLangDir, reqDataVer);
                 deleteRecursive(tmpDir);
                 if (!tmpDir.mkdirs() && !tmpDir.isDirectory()) {
                     Log.w(TAG, "OTA failed to create tmpDir: " + tmpDir);
+                    OTA_LAST_FAIL_MS.put(reqDataVer, System.currentTimeMillis());
                     return;
                 }
                 unzipSafe(zipBytes, tmpDir);
                 try (FileOutputStream fos = new FileOutputStream(new File(tmpDir, "revision.txt"))) {
                     fos.write(Integer.toString(remoteRev).getBytes(StandardCharsets.UTF_8));
                 }
+                try (FileOutputStream fos = new FileOutputStream(new File(tmpDir, "sha256.txt"))) {
+                    fos.write(zipSha256.getBytes(StandardCharsets.UTF_8));
+                }
                 deleteRecursive(targetDir);
                 if (!tmpDir.renameTo(targetDir)) {
                     Log.w(TAG, "OTA failed to rename tmpDir -> targetDir");
                     deleteRecursive(tmpDir);
+                    OTA_LAST_FAIL_MS.put(reqDataVer, System.currentTimeMillis());
                     return;
                 }
+                pruneOldOtaVersions(externalOtaLangDir, reqDataVer);
                 META_CACHE.clear();
-                Log.i(TAG, "OTA installed [" + gameId + " " + reqDataVer + "] rev=" + remoteRev);
+                OTA_LAST_FAIL_MS.remove(reqDataVer);
+                OTA_CHECKED.put(reqDataVer, Boolean.TRUE);
+                Log.i(TAG, "OTA installed [" + gameId + "/" + lang + " " + reqDataVer + "] rev=" + remoteRev);
             } catch (Exception e) {
+                OTA_LAST_FAIL_MS.put(reqDataVer, System.currentTimeMillis());
                 Log.i(TAG, "OTA check skipped (" + e.getClass().getSimpleName() + ": " + e.getMessage() + ")");
             }
         }
     }
 
     private static int getActiveRevisionForVersion(String dataVer) {
-        if (externalOtaDir != null) {
-            File revFile = new File(new File(externalOtaDir, dataVer), "revision.txt");
+        if (externalOtaLangDir != null) {
+            File revFile = new File(new File(externalOtaLangDir, dataVer), "revision.txt");
             if (revFile.isFile()) {
                 try {
                     String s = readFileText(revFile);
@@ -297,7 +350,44 @@ public final class VnCdnProxy {
         return 0;
     }
 
+    private static String getActiveSha256ForVersion(String dataVer) {
+        if (externalOtaLangDir != null) {
+            File shaFile = new File(new File(externalOtaLangDir, dataVer), "sha256.txt");
+            if (shaFile.isFile()) {
+                try {
+                    return readFileText(shaFile).trim().toLowerCase(Locale.ROOT);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        if (dataVer.equals(bundledDataVer)) {
+            return bundledZipSha256 != null ? bundledZipSha256 : "";
+        }
+        return "";
+    }
+
+    private static void pruneOldOtaVersions(File langDir, String keepDataVer) {
+        if (langDir == null || !langDir.isDirectory()) {
+            return;
+        }
+        File[] children = langDir.listFiles();
+        if (children == null) {
+            return;
+        }
+        for (File child : children) {
+            String name = child.getName();
+            if (!keepDataVer.equals(name)) {
+                deleteRecursive(child);
+            }
+        }
+    }
+
     private static byte[] downloadWithRedirects(String urlStr, int connectTimeoutMs, int readTimeoutMs) throws IOException {
+        return downloadWithRedirects(urlStr, connectTimeoutMs, readTimeoutMs, false);
+    }
+
+    private static byte[] downloadWithRedirects(
+            String urlStr, int connectTimeoutMs, int readTimeoutMs, boolean noCache) throws IOException {
         String current = urlStr;
         for (int hop = 0; hop < 6; hop++) {
             HttpURLConnection conn = (HttpURLConnection) new URL(current).openConnection();
@@ -305,6 +395,11 @@ public final class VnCdnProxy {
             conn.setReadTimeout(readTimeoutMs);
             conn.setRequestMethod("GET");
             conn.setInstanceFollowRedirects(false);
+            if (noCache) {
+                conn.setUseCaches(false);
+                conn.setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate");
+                conn.setRequestProperty("Pragma", "no-cache");
+            }
             try {
                 int code = conn.getResponseCode();
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
@@ -434,10 +529,10 @@ public final class VnCdnProxy {
     }
 
     private static File getOtaFile(String reqDataVer, String key) {
-        if (externalOtaDir == null || reqDataVer == null || reqDataVer.isEmpty()) {
+        if (externalOtaLangDir == null || reqDataVer == null || reqDataVer.isEmpty()) {
             return null;
         }
-        File verDir = new File(externalOtaDir, reqDataVer);
+        File verDir = new File(externalOtaLangDir, reqDataVer);
         if (!new File(verDir, "revision.txt").isFile()) {
             return null;
         }
