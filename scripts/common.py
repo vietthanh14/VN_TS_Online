@@ -472,15 +472,232 @@ PRELOAD_STRING_REPLACEMENTS_BY_LANG = {
 
 PRELOAD_STRING_REPLACEMENTS = PRELOAD_STRING_REPLACEMENTS_BY_LANG["vi"]
 
+ORIG_STRING_COUNT_LUA = """function string.Count(str)
+  local len = #str;
+  local left = len;
+  local cnt = 0;
+  local arr = { 0, 0xc0, 0xe0, 0xf0, 0xf8, 0xfc };
+
+  while left ~= 0 do
+    local tmp = string.byte(str, -left);
+    local i = #arr;
+
+    while arr[i] do
+      if tmp >= arr[i] then
+        left = left - i;
+        break;
+      end
+
+      i = i - 1;
+    end
+
+    cnt = cnt + 1;
+  end
+
+  return cnt;
+end"""
+
+FIXED_STRING_COUNT_LUA = """function string.Count(str)
+  if str == nil or str == "" then return 0; end
+  local len = #str;
+  local left = len;
+  local cnt = 0;
+  local arr = { 0, 0xc0, 0xe0, 0xf0, 0xf8, 0xfc };
+
+  while left > 0 do
+    local tmp = string.byte(str, -left);
+    if tmp == nil then
+      break;
+    end
+    local i = #arr;
+
+    while arr[i] do
+      if tmp >= arr[i] then
+        left = left - i;
+        break;
+      end
+
+      i = i - 1;
+    end
+
+    cnt = cnt + 1;
+  end
+
+  return cnt;
+end"""
+
+ORIG_STRING_SUB_LUA = (
+    'function string.Sub(str, start, len)\n'
+    '  local firstResult = "";\n'
+    '  local strResult = "";\n'
+    '  local maxLen = string.len(str);\n'
+    '  start = start - 1;\n\n'
+    '  --找到起始位置\n'
+    '  local preSite = 1;\n\n'
+    '  if start > 0 then\n'
+    '    for i = 1, maxLen do\n'
+    '      local s_dropping = string.byte(str, i);\n'
+    '      if not s_dropping then\n'
+    '        local s_str = string.sub(str, preSite, i - 1);\n\n'
+    '        preSite = i + 1;\n'
+    '        break;\n'
+    '      end\n'
+    '      \n'
+    '      if s_dropping < 128 or (i + 1 - preSite) == 3 then\n'
+    '        local s_str = string.sub(str, preSite, i);\n\n'
+    '        preSite = i + 1;\n'
+    '        firstResult = string.Concat(firstResult, s_str);\n\n'
+    '        local curLen = string.Count(firstResult);\n'
+    '        if curLen == start then\n'
+    '          break;\n'
+    '        end\n'
+    '      end\n'
+    '    end\n'
+    '  end\n'
+    '  \n'
+    '  --截取字符串\n'
+    '  preSite = string.len(firstResult) + 1;\n'
+    '  local startC = preSite;\n'
+    '  for i = startC, maxLen do\n'
+    '    local s_dropping = string.byte(str, i);\n'
+    '    if not s_dropping then\n'
+    '      local s_str = string.sub(str, preSite, i - 1);\n\n'
+    '      preSite = i;\n'
+    '      strResult = string.Concat(strResult, s_str);\n\n'
+    '      return strResult\n'
+    '    end\n'
+    '    \n'
+    '    if s_dropping < 128 or (i + 1 - preSite) == 3 then\n'
+    '      local s_str = string.sub(str, preSite, i)\n\n'
+    '      preSite = i + 1;\n'
+    '      strResult = string.Concat(strResult, s_str);\n\n'
+    '      local curLen = string.Count(strResult);\n'
+    '      if curLen == len then\n'
+    '        return strResult;\n'
+    '      end\n'
+    '    end\n'
+    '  end\n\n'
+    '  return strResult;\n'
+    'end'
+)
+
+FIXED_STRING_SUB_LUA = r"""function string.Sub(str, start, len)
+  if str == nil or str == "" then return ""; end
+  local initIndex = 1;
+  if start == nil or start < 1 then start = 1; end
+  local endIndex;
+  if len == nil then
+    endIndex = string.Count(str);
+  else
+    endIndex = start + len - initIndex;
+  end
+
+  if endIndex < start then return ""; end
+
+  local result = {};
+  local index = initIndex;
+  for singleChar in string.gmatch(str, "([%z\1-\127\194-\244][\128-\191]*)") do
+    if index > endIndex then
+      break;
+    end
+    if index >= start then
+      result[#result + 1] = singleChar;
+    end
+    index = index + 1;
+  end
+  return table.concat(result);
+end"""
+
+ORIG_STRING_GET_LENGTH_LUA = """function string.GetLength(s)
+  --计算字符串宽度
+  --可以计算出字符宽度，用于显示使用
+  local lenInByte = #s;
+  local width = 0;
+  local i = 1;
+
+  while i <= lenInByte do
+    local curByte = string.byte(s, i);
+
+    local byteCount = 1;
+    if curByte > 0 and curByte <= 127 then
+      --1字节字符
+      byteCount = 1;
+    elseif curByte >= 192 and curByte < 223 then
+      --双字节字符
+      byteCount = 2;
+    elseif curByte >= 224 and curByte < 239 then
+      --汉字
+      byteCount = 2;  --原本是3  因為delphi一個中文字長度是2所以改2
+    elseif curByte >= 240 and curByte <= 247 then
+      --4字节字符
+      byteCount = 4;
+    end
+
+    --重置下一字节的索引
+    i = i + byteCount;
+
+    --字符的个数（长度
+    width = width + 1;
+  end
+
+  return width;
+end"""
+
+FIXED_STRING_GET_LENGTH_LUA = """function string.GetLength(s)
+  if s == nil or s == "" then return 0; end
+  if TextChecker ~= nil and TextChecker.GetLength ~= nil then
+    return TextChecker.GetLength(s);
+  end
+  local lenInByte = #s;
+  local width = 0;
+  local i = 1;
+
+  while i <= lenInByte do
+    local curByte = string.byte(s, i);
+
+    local byteCount = 1;
+    if curByte > 0 and curByte <= 127 then
+      byteCount = 1;
+    elseif curByte >= 192 and curByte <= 223 then
+      byteCount = 2;
+    elseif curByte >= 224 and curByte <= 239 then
+      byteCount = 2;
+    elseif curByte >= 240 and curByte <= 247 then
+      byteCount = 4;
+    end
+
+    i = i + byteCount;
+    width = width + 1;
+  end
+
+  return width;
+end"""
+
+UTF8_LUA_FUNCTION_PATCHES = (
+    ("string.Count", ORIG_STRING_COUNT_LUA, FIXED_STRING_COUNT_LUA),
+    ("string.Sub", ORIG_STRING_SUB_LUA, FIXED_STRING_SUB_LUA),
+    ("string.GetLength", ORIG_STRING_GET_LENGTH_LUA, FIXED_STRING_GET_LENGTH_LUA),
+)
+
 
 def translate_common_string_lua(src_utf8: bytes, lang: str = "vi") -> bytes:
     replacements = PRELOAD_STRING_REPLACEMENTS_BY_LANG.get(lang)
     if replacements is None:
         raise ValueError(f"Unsupported language for string.lua: {lang}")
-    text = src_utf8.decode("utf-8")
+    raw_text = src_utf8.decode("utf-8")
+    has_crlf = "\r\n" in raw_text
+    text = raw_text.replace("\r\n", "\n")
     for old, new in replacements:
         assert old in text, f"Missing expected preload string in string.lua: {old}"
         text = text.replace(old, new, 1)
+    for fn_name, old_block, new_block in UTF8_LUA_FUNCTION_PATCHES:
+        hits = text.count(old_block)
+        assert hits == 1, f"Expected 1 occurrence of {fn_name} in string.lua, got {hits}"
+        text = text.replace(old_block, new_block, 1)
+    expected_gmatch = r'string.gmatch(str, "([%z\1-\127\194-\244][\128-\191]*)")'
+    assert expected_gmatch in text, "UTF-8 gmatch pattern missing or escaped improperly"
+    if has_crlf:
+        text = text.replace("\n", "\r\n")
     plain = text.encode("utf-8")
     enc = aes_encrypt_lua(plain)
     assert aes_decrypt_lua(enc) == plain
